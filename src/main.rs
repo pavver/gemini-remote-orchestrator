@@ -1,6 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo,
         State,
     },
     response::Response,
@@ -11,8 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     process::Child,
@@ -21,10 +23,17 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as TungsteniteMessage};
 use uuid::Uuid;
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+struct OrchestratorConfig {
+    login: String,
+    password: String,
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "action")]
 enum ClientCommand {
+    AUTH { login: String, password: String },
     LIST_SESSIONS,
     START_SESSION { dir: String },
     STOP_SESSION { session_id: String },
@@ -43,6 +52,8 @@ struct SessionInfo {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type")]
 enum OrchestratorResponse {
+    AUTH_OK,
+    AUTH_FAILED { message: String },
     SESSION_LIST { sessions: Vec<SessionInfo> },
     SESSION_STARTED { session_id: String, dir: String },
     SESSION_STOPPED { session_id: String },
@@ -61,17 +72,24 @@ struct Session {
 }
 
 struct AppStateInner {
+    config: OrchestratorConfig,
     sessions: HashMap<String, Session>,
     clients: Vec<mpsc::Sender<String>>,
+    failed_attempts: HashMap<IpAddr, Instant>,
 }
 
 type AppState = Arc<Mutex<AppStateInner>>;
 
 #[tokio::main]
 async fn main() {
+    let config_str = std::fs::read_to_string("config.json").expect("Failed to read config.json");
+    let config: OrchestratorConfig = serde_json::from_str(&config_str).expect("Failed to parse config.json");
+
     let state: AppState = Arc::new(Mutex::new(AppStateInner {
+        config,
         sessions: HashMap::new(),
         clients: Vec::new(),
+        failed_attempts: HashMap::new(),
     }));
 
     let app = Router::new()
@@ -80,11 +98,15 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await.unwrap();
     println!("Orchestrator running on ws://0.0.0.0:8000/ws");
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    State(state): State<AppState>,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, state, addr.ip()))
 }
 
 async fn broadcast_global(state: &AppState, msg: OrchestratorResponse) {
@@ -101,9 +123,25 @@ async fn broadcast_global(state: &AppState, msg: OrchestratorResponse) {
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
     let (mut sender, mut receiver) = socket.split();
     let (client_tx, mut client_rx) = mpsc::channel::<String>(100);
+
+    // Check if IP is blocked (simple rate limiting: 5 seconds delay after failure)
+    {
+        let st = state.lock().await;
+        if let Some(last_fail) = st.failed_attempts.get(&ip) {
+            let elapsed = last_fail.elapsed();
+            if elapsed < Duration::from_secs(5) {
+                let wait_time = 5 - elapsed.as_secs();
+                let resp = OrchestratorResponse::AUTH_FAILED { 
+                    message: format!("Too many attempts. Please wait {} seconds.", wait_time) 
+                };
+                let _ = sender.send(Message::Text(serde_json::to_string(&resp).unwrap().into())).await;
+                return;
+            }
+        }
+    }
 
     {
         let mut st = state.lock().await;
@@ -125,10 +163,37 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     let recv_task = tokio::spawn(async move {
         let mut next_port = 8100;
+        let mut authenticated = false;
 
         while let Some(Ok(Message::Text(text))) = receiver.next().await {
             let command: Result<ClientCommand, _> = serde_json::from_str(text.as_str());
             
+            if !authenticated {
+                match command {
+                    Ok(ClientCommand::AUTH { login, password }) => {
+                        let st = state_clone.lock().await;
+                        if login == st.config.login && password == st.config.password {
+                            authenticated = true;
+                            let resp = OrchestratorResponse::AUTH_OK;
+                            let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
+                            continue;
+                        } else {
+                            let resp = OrchestratorResponse::AUTH_FAILED { message: "Invalid credentials".to_string() };
+                            let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
+                            drop(st);
+                            let mut st_fail = state_clone.lock().await;
+                            st_fail.failed_attempts.insert(ip, Instant::now());
+                            return;
+                        }
+                    }
+                    _ => {
+                        let resp = OrchestratorResponse::AUTH_FAILED { message: "Authentication required".to_string() };
+                        let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
+                        return;
+                    }
+                }
+            }
+
             match command {
                 Ok(ClientCommand::LIST_SESSIONS) => {
                     let st = state_clone.lock().await;
@@ -149,7 +214,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         .spawn().unwrap().wait().await;
 
                     let run_cmd = format!(
-                        "export GEMINI_REMOTE_ENABLED=true; export GEMINI_REMOTE_PORT={}; /usr/bin/node /home/radxa/gemini/gemini-cli/packages/cli/dist/index.js",
+                        "/usr/bin/node /home/radxa/gemini/gemini-cli/packages/cli/dist/index.js --remote --remote-port {}",
                         port
                     );
 
@@ -185,6 +250,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         tokio::spawn(async move {
                             while let Some(Ok(TungsteniteMessage::Text(msg))) = cli_read.next().await {
                                 let msg_str = msg.to_string();
+                                println!("[ORCH] Received from CLI: {}", msg_str);
                                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&msg_str) {
                                     let wrapper = OrchestratorResponse::PROXY_MESSAGE {
                                         session_id: session_id_inner.clone(),
