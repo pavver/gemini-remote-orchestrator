@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicU16, Ordering}},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -59,6 +59,7 @@ enum OrchestratorResponse {
     SESSION_STOPPED { session_id: String },
     ERROR { message: String },
     PROXY_MESSAGE { session_id: String, message: serde_json::Value },
+    PONG,
 }
 
 struct Session {
@@ -76,6 +77,7 @@ struct AppStateInner {
     sessions: HashMap<String, Session>,
     clients: Vec<mpsc::Sender<String>>,
     failed_attempts: HashMap<IpAddr, Instant>,
+    next_port: AtomicU16,
 }
 
 type AppState = Arc<Mutex<AppStateInner>>;
@@ -90,6 +92,7 @@ async fn main() {
         sessions: HashMap::new(),
         clients: Vec::new(),
         failed_attempts: HashMap::new(),
+        next_port: AtomicU16::new(8100),
     }));
 
     let app = Router::new()
@@ -148,6 +151,19 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
         st.clients.push(client_tx.clone());
     }
 
+    // Heartbeat task: Send PONG every 20 seconds to keep connection alive
+    let heartbeat_tx = client_tx.clone();
+    let heartbeat_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        loop {
+            interval.tick().await;
+            let ping = serde_json::to_string(&OrchestratorResponse::PONG).unwrap();
+            if heartbeat_tx.send(ping).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let send_task = tokio::spawn(async move {
         while let Some(msg) = client_rx.recv().await {
             if sender.send(Message::Text(msg.into())).await.is_err() {
@@ -162,7 +178,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
     let connected_sessions_clone = connected_sessions.clone();
 
     let recv_task = tokio::spawn(async move {
-        let mut next_port = 8100;
         let mut authenticated = false;
 
         while let Some(Ok(Message::Text(text))) = receiver.next().await {
@@ -205,8 +220,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                 }
                 Ok(ClientCommand::START_SESSION { dir }) => {
                     let session_id = Uuid::new_v4().to_string();
-                    let port = next_port;
-                    next_port += 1;
+                    let port = {
+                        let st = state_clone.lock().await;
+                        st.next_port.fetch_add(1, Ordering::SeqCst)
+                    };
 
                     let tmux_session_name = format!("gemini-{}", &session_id[..8]);
                     let _ = tokio::process::Command::new("/usr/bin/tmux")
@@ -250,16 +267,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                         tokio::spawn(async move {
                             while let Some(Ok(TungsteniteMessage::Text(msg))) = cli_read.next().await {
                                 let msg_str = msg.to_string();
-                                println!("[ORCH] Received from CLI: {}", msg_str);
                                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&msg_str) {
                                     let wrapper = OrchestratorResponse::PROXY_MESSAGE {
                                         session_id: session_id_inner.clone(),
                                         message: parsed,
                                     };
                                     if let Ok(wrapper_str) = serde_json::to_string(&wrapper) {
-                                        let subs = subscribers_inner.lock().await;
-                                        for sub in subs.iter() {
-                                            let _ = sub.send(wrapper_str.clone()).await;
+                                        let mut subs = subscribers_inner.lock().await;
+                                        let mut to_remove = Vec::new();
+                                        for (i, sub) in subs.iter().enumerate() {
+                                            if sub.send(wrapper_str.clone()).await.is_err() {
+                                                to_remove.push(i);
+                                            }
+                                        }
+                                        for i in to_remove.into_iter().rev() {
+                                            subs.remove(i);
                                         }
                                     }
                                 }
@@ -314,5 +336,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
     tokio::select! {
         _ = send_task => (),
         _ = recv_task => (),
+        _ = heartbeat_task => (),
     };
 }
