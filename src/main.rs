@@ -17,8 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    process::Child,
     sync::{mpsc, Mutex},
+    signal::unix::{signal, SignalKind},
+    io::AsyncWriteExt,
 };
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as TungsteniteMessage};
 use uuid::Uuid;
@@ -57,19 +58,17 @@ enum OrchestratorResponse {
     SESSION_LIST { sessions: Vec<SessionInfo> },
     SESSION_STARTED { session_id: String, dir: String },
     SESSION_STOPPED { session_id: String },
+    SESSION_CONNECTED { session_id: String },
     ERROR { message: String },
     PROXY_MESSAGE { session_id: String, message: serde_json::Value },
     PONG,
 }
 
+#[derive(Clone)]
 struct Session {
-    #[allow(dead_code)]
-    child: Child,
-    #[allow(dead_code)]
     port: u16,
     dir: String,
-    cli_tx: mpsc::Sender<String>,
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
+    token: String,
 }
 
 struct AppStateInner {
@@ -81,6 +80,31 @@ struct AppStateInner {
 }
 
 type AppState = Arc<Mutex<AppStateInner>>;
+
+async fn kill_all_sessions(state: &AppState) {
+    let st = state.lock().await;
+    for (id, _) in st.sessions.iter() {
+        let tmux_session_name = format!("gemini-{}", &id[..8]);
+        let _ = tokio::process::Command::new("/usr/bin/tmux")
+            .args(["kill-session", "-t", &tmux_session_name])
+            .spawn();
+    }
+}
+
+async fn log_traffic(direction: &str, session_id: &str, message: &str) {
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let log_line = format!("[{}] [{}] Session: {} | {}\n", timestamp, direction, &session_id[..8], message);
+    print!("{}", log_line);
+    
+    if let Ok(mut file) = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("proxy.log")
+        .await 
+    {
+        let _ = file.write_all(log_line.as_bytes()).await;
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -97,7 +121,19 @@ async fn main() {
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .with_state(state);
+        .with_state(state.clone());
+
+    let state_for_shutdown = state.clone();
+    tokio::spawn(async move {
+        let mut sigint = signal(SignalKind::interrupt()).unwrap();
+        let mut sigterm = signal(SignalKind::terminate()).unwrap();
+        tokio::select! {
+            _ = sigint.recv() => (),
+            _ = sigterm.recv() => (),
+        };
+        kill_all_sessions(&state_for_shutdown).await;
+        std::process::exit(0);
+    });
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await.unwrap();
     println!("Orchestrator running on ws://0.0.0.0:8000/ws");
@@ -112,73 +148,36 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, addr.ip()))
 }
 
-async fn broadcast_global(state: &AppState, msg: OrchestratorResponse) {
-    let msg_str = serde_json::to_string(&msg).unwrap();
-    let mut st = state.lock().await;
-    let mut to_remove = Vec::new();
-    for (i, client) in st.clients.iter().enumerate() {
-        if client.send(msg_str.clone()).await.is_err() {
-            to_remove.push(i);
-        }
-    }
-    for i in to_remove.into_iter().rev() {
-        st.clients.remove(i);
-    }
-}
-
-async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
+async fn handle_socket(socket: WebSocket, state: AppState, _ip: IpAddr) {
     let (mut sender, mut receiver) = socket.split();
     let (client_tx, mut client_rx) = mpsc::channel::<String>(100);
-
-    // Check if IP is blocked (simple rate limiting: 5 seconds delay after failure)
-    {
-        let st = state.lock().await;
-        if let Some(last_fail) = st.failed_attempts.get(&ip) {
-            let elapsed = last_fail.elapsed();
-            if elapsed < Duration::from_secs(5) {
-                let wait_time = 5 - elapsed.as_secs();
-                let resp = OrchestratorResponse::AUTH_FAILED { 
-                    message: format!("Too many attempts. Please wait {} seconds.", wait_time) 
-                };
-                let _ = sender.send(Message::Text(serde_json::to_string(&resp).unwrap().into())).await;
-                return;
-            }
-        }
-    }
 
     {
         let mut st = state.lock().await;
         st.clients.push(client_tx.clone());
     }
 
-    // Heartbeat task: Send PONG every 20 seconds to keep connection alive
     let heartbeat_tx = client_tx.clone();
-    let heartbeat_task = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         loop {
             interval.tick().await;
-            let ping = serde_json::to_string(&OrchestratorResponse::PONG).unwrap();
-            if heartbeat_tx.send(ping).await.is_err() {
-                break;
-            }
+            let _ = heartbeat_tx.send(serde_json::to_string(&OrchestratorResponse::PONG).unwrap()).await;
         }
     });
 
     let send_task = tokio::spawn(async move {
         while let Some(msg) = client_rx.recv().await {
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
-            }
+            if sender.send(Message::Text(msg.into())).await.is_err() { break; }
         }
     });
 
     let state_clone = state.clone();
     let client_tx_clone = client_tx.clone();
-    let connected_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
-    let connected_sessions_clone = connected_sessions.clone();
 
     let recv_task = tokio::spawn(async move {
         let mut authenticated = false;
+        let active_proxies: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>> = Arc::new(Mutex::new(HashMap::new()));
 
         while let Some(Ok(Message::Text(text))) = receiver.next().await {
             let command: Result<ClientCommand, _> = serde_json::from_str(text.as_str());
@@ -189,23 +188,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                         let st = state_clone.lock().await;
                         if login == st.config.login && password == st.config.password {
                             authenticated = true;
-                            let resp = OrchestratorResponse::AUTH_OK;
-                            let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
+                            let _ = client_tx_clone.send(serde_json::to_string(&OrchestratorResponse::AUTH_OK).unwrap()).await;
                             continue;
                         } else {
-                            let resp = OrchestratorResponse::AUTH_FAILED { message: "Invalid credentials".to_string() };
-                            let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
-                            drop(st);
-                            let mut st_fail = state_clone.lock().await;
-                            st_fail.failed_attempts.insert(ip, Instant::now());
+                            let _ = client_tx_clone.send(serde_json::to_string(&OrchestratorResponse::AUTH_FAILED { message: "Invalid".into() }).unwrap()).await;
                             return;
                         }
                     }
-                    _ => {
-                        let resp = OrchestratorResponse::AUTH_FAILED { message: "Authentication required".to_string() };
-                        let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
-                        return;
-                    }
+                    _ => continue,
                 }
             }
 
@@ -215,117 +205,116 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
                     let sessions: Vec<SessionInfo> = st.sessions.iter()
                         .map(|(id, s)| SessionInfo { id: id.clone(), dir: s.dir.clone() })
                         .collect();
-                    let resp = OrchestratorResponse::SESSION_LIST { sessions };
-                    let _ = client_tx_clone.send(serde_json::to_string(&resp).unwrap()).await;
+                    let _ = client_tx_clone.send(serde_json::to_string(&OrchestratorResponse::SESSION_LIST { sessions }).unwrap()).await;
                 }
                 Ok(ClientCommand::START_SESSION { dir }) => {
                     let session_id = Uuid::new_v4().to_string();
-                    let port = {
-                        let st = state_clone.lock().await;
-                        st.next_port.fetch_add(1, Ordering::SeqCst)
-                    };
+                    let port = state_clone.lock().await.next_port.fetch_add(1, Ordering::SeqCst);
+                    let token = Uuid::new_v4().to_string();
 
-                    let tmux_session_name = format!("gemini-{}", &session_id[..8]);
+                    let tmux_name = format!("gemini-{}", &session_id[..8]);
                     let _ = tokio::process::Command::new("/usr/bin/tmux")
-                        .args(["new-session", "-d", "-s", &tmux_session_name, "-c", &dir])
+                        .args(["new-session", "-d", "-s", &tmux_name, "-c", &dir])
                         .spawn().unwrap().wait().await;
 
-                    let run_cmd = format!(
-                        "/usr/bin/node /home/radxa/gemini/gemini-cli/packages/cli/dist/index.js --remote --remote-port {}",
-                        port
-                    );
+                    let cmd = format!("/usr/bin/node /home/radxa/gemini/gemini-cli/packages/cli/dist/index.js --remote --remote-port {} --remote-token {}", port, token);
+                    let _ = tokio::process::Command::new("/usr/bin/tmux").args(["send-keys", "-t", &tmux_name, &cmd, "C-m"]).spawn().unwrap().wait().await;
 
-                    let _ = tokio::process::Command::new("/usr/bin/tmux")
-                        .args(["send-keys", "-t", &tmux_session_name, &run_cmd, "C-m"])
-                        .spawn().unwrap().wait().await;
-
-                    let ws_url = format!("ws://localhost:{}/remote", port);
-                    let mut cli_ws_stream = None;
-                    for _ in 0..30 {
-                        if let Ok((s, _)) = connect_async(&ws_url).await {
-                            cli_ws_stream = Some(s);
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-
-                    if let Some(cli_ws_stream) = cli_ws_stream {
-                        let (mut cli_write, mut cli_read) = cli_ws_stream.split();
-                        let (cli_tx, mut cli_rx) = mpsc::channel::<String>(100);
-                        let subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>> = Arc::new(Mutex::new(Vec::new()));
-                        
-                        tokio::spawn(async move {
-                            while let Some(msg) = cli_rx.recv().await {
-                                if cli_write.send(TungsteniteMessage::Text(msg.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                        });
-
-                        let subscribers_inner = subscribers.clone();
-                        let session_id_inner = session_id.clone();
-                        tokio::spawn(async move {
-                            while let Some(Ok(TungsteniteMessage::Text(msg))) = cli_read.next().await {
-                                let msg_str = msg.to_string();
-                                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&msg_str) {
-                                    let wrapper = OrchestratorResponse::PROXY_MESSAGE {
-                                        session_id: session_id_inner.clone(),
-                                        message: parsed,
-                                    };
-                                    if let Ok(wrapper_str) = serde_json::to_string(&wrapper) {
-                                        let mut subs = subscribers_inner.lock().await;
-                                        let mut to_remove = Vec::new();
-                                        for (i, sub) in subs.iter().enumerate() {
-                                            if sub.send(wrapper_str.clone()).await.is_err() {
-                                                to_remove.push(i);
-                                            }
-                                        }
-                                        for i in to_remove.into_iter().rev() {
-                                            subs.remove(i);
-                                        }
-                                    }
-                                }
-                            }
-                        });
-
-                        let dummy_child = tokio::process::Command::new("true").spawn().unwrap();
-                        state_clone.lock().await.sessions.insert(session_id.clone(), Session {
-                            child: dummy_child,
-                            port,
-                            dir: dir.clone(),
-                            cli_tx,
-                            subscribers,
-                        });
-
-                        broadcast_global(&state_clone, OrchestratorResponse::SESSION_STARTED { session_id, dir }).await;
-                    }
+                    state_clone.lock().await.sessions.insert(session_id.clone(), Session { port, dir: dir.clone(), token });
+                    
+                    let msg = OrchestratorResponse::SESSION_STARTED { session_id, dir };
+                    let msg_str = serde_json::to_string(&msg).unwrap();
+                    let st = state_clone.lock().await;
+                    for client in st.clients.iter() { let _ = client.send(msg_str.clone()).await; }
                 }
                 Ok(ClientCommand::STOP_SESSION { session_id }) => {
-                    let mut st = state_clone.lock().await;
-                    if let Some(_) = st.sessions.remove(&session_id) {
-                        let tmux_session_name = format!("gemini-{}", &session_id[..8]);
-                        let _ = tokio::process::Command::new("/usr/bin/tmux")
-                            .args(["kill-session", "-t", &tmux_session_name]).spawn();
-                        drop(st);
-                        broadcast_global(&state_clone, OrchestratorResponse::SESSION_STOPPED { session_id }).await;
+                    if state_clone.lock().await.sessions.remove(&session_id).is_some() {
+                        let _ = tokio::process::Command::new("/usr/bin/tmux").args(["kill-session", "-t", &format!("gemini-{}", &session_id[..8])]).spawn();
+                        active_proxies.lock().await.remove(&session_id);
+                        let msg = OrchestratorResponse::SESSION_STOPPED { session_id };
+                        let msg_str = serde_json::to_string(&msg).unwrap();
+                        let st = state_clone.lock().await;
+                        for client in st.clients.iter() { let _ = client.send(msg_str.clone()).await; }
                     }
                 }
                 Ok(ClientCommand::CONNECT_SESSION { session_id }) => {
-                    let st = state_clone.lock().await;
-                    if let Some(session) = st.sessions.get(&session_id) {
-                        let mut subs = session.subscribers.lock().await;
-                        if !subs.iter().any(|tx| tx.same_channel(&client_tx_clone)) {
-                            subs.push(client_tx_clone.clone());
-                            connected_sessions_clone.lock().await.push(session_id.clone());
-                        }
+                    if active_proxies.lock().await.contains_key(&session_id) {
+                        let _ = client_tx_clone.send(serde_json::to_string(&OrchestratorResponse::SESSION_CONNECTED { session_id }).unwrap()).await;
+                        continue;
+                    }
+                    
+                    let session_data = state_clone.lock().await.sessions.get(&session_id).cloned();
+                    if let Some(s) = session_data {
+                        let tx = client_tx_clone.clone();
+                        let sid = session_id.clone();
+                        let active_proxies_clone = active_proxies.clone();
+                        
+                        tokio::spawn(async move {
+                            let mut ws_stream_opt = None;
+                            for _ in 0..60 { 
+                                if let Ok((ws, _)) = connect_async(format!("ws://127.0.0.1:{}", s.port)).await {
+                                    ws_stream_opt = Some(ws);
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+
+                            if let Some(ws_stream) = ws_stream_opt {
+                                let (mut cli_write, mut cli_read) = ws_stream.split();
+                                
+                                let auth_payload = serde_json::json!({"action": "auth", "token": s.token, "version": 1});
+                                let _ = cli_write.send(TungsteniteMessage::Text(auth_payload.to_string().into())).await;
+
+                                let mut authenticated_cli = false;
+                                for _ in 0..10 {
+                                    if let Some(Ok(TungsteniteMessage::Text(msg))) = cli_read.next().await {
+                                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&msg.to_string()) {
+                                            if parsed.get("type").and_then(|t| t.as_str()) == Some("auth_ok") {
+                                                authenticated_cli = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if !authenticated_cli { return; }
+
+                                let (cli_tx, mut cli_rx) = mpsc::channel::<String>(100);
+                                active_proxies_clone.lock().await.insert(sid.clone(), cli_tx);
+
+                                let _ = tx.send(serde_json::to_string(&OrchestratorResponse::SESSION_CONNECTED { session_id: sid.clone() }).unwrap()).await;
+
+                                // Proxy: Web -> CLI
+                                let sid_for_web = sid.clone();
+                                tokio::spawn(async move {
+                                    while let Some(msg) = cli_rx.recv().await {
+                                        log_traffic("WEB -> CLI", &sid_for_web, &msg).await;
+                                        if cli_write.send(TungsteniteMessage::Text(msg.into())).await.is_err() { break; }
+                                    }
+                                });
+
+                                // Proxy: CLI -> Web
+                                let tx_inner = tx.clone();
+                                let sid_inner = sid.clone();
+                                while let Some(Ok(TungsteniteMessage::Text(msg))) = cli_read.next().await {
+                                    let msg_str = msg.to_string();
+                                    log_traffic("CLI -> WEB", &sid_inner, &msg_str).await;
+                                    if let Ok(message_json) = serde_json::from_str::<serde_json::Value>(&msg_str) {
+                                        let wrapper = OrchestratorResponse::PROXY_MESSAGE { session_id: sid_inner.clone(), message: message_json };
+                                        if let Ok(wrapper_str) = serde_json::to_string(&wrapper) {
+                                            if tx_inner.send(wrapper_str).await.is_err() { break; }
+                                        }
+                                    }
+                                }
+                                active_proxies_clone.lock().await.remove(&sid_inner);
+                            }
+                        });
                     }
                 }
                 Ok(ClientCommand::CLI_COMMAND { session_id, payload }) => {
-                    let st = state_clone.lock().await;
-                    if let Some(session) = st.sessions.get(&session_id) {
-                        if let Ok(msg_str) = serde_json::to_string(&payload) {
-                            let _ = session.cli_tx.send(msg_str).await;
-                        }
+                    let proxies = active_proxies.lock().await;
+                    if let Some(tx) = proxies.get(&session_id) {
+                        let _ = tx.send(payload.to_string()).await;
                     }
                 }
                 _ => {}
@@ -336,6 +325,5 @@ async fn handle_socket(socket: WebSocket, state: AppState, ip: IpAddr) {
     tokio::select! {
         _ = send_task => (),
         _ = recv_task => (),
-        _ = heartbeat_task => (),
     };
 }
